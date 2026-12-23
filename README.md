@@ -1,5 +1,8 @@
 # WSL System Guard
 
+> **Archived project (23 Dec 2026).** This work is now part of the **ops-automation** project. Its key notes are in `UNIFIED_STATE.md` (branch `claude/agent-work-import`) in tom-stening/ops-automation, section "Folded projects".
+> Start new work there. This repo is kept as it is; nothing was deleted.
+
 WSL System Guard is a host-level daemon that monitors memory and swap pressure
 for the whole WSL environment and propagates pressure events to all discovered
 git repositories.
