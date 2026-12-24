@@ -49,6 +49,8 @@ Important keys:
 - `critical_available_mb`: critical threshold for free memory
 - `warn_swap_pct`: warning threshold for swap usage
 - `critical_swap_pct`: critical threshold for swap usage
+- `event_cooldown_s`: shortest gap between hook runs in one repo (a warning that turns critical runs the hook straight away)
+- `max_events_mb`: size at which `events.jsonl` moves to `events.jsonl.1`, replacing the older one (0 turns this off)
 
 ## Repo contract
 
@@ -67,6 +69,9 @@ Environment variables exposed:
 - `WSL_GUARD_EVENT_TIME`
 
 See `examples/repo-hook.sh`.
+
+The guard also writes the current level to `.git/wsl-system-guard-state.json`. When
+pressure ends it sets the level back to `normal`, without running the script.
 
 ## One-shot mode
 

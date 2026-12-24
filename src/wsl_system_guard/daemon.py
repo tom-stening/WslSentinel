@@ -30,7 +30,10 @@ DEFAULT_CONFIG = {
     "critical_swap_pct": 70.0,
     "repo_action_timeout_s": 15,
     "event_cooldown_s": 120,
+    "max_events_mb": 10,
 }
+
+REPO_STATE_NAME = "wsl-system-guard-state.json"
 
 
 @dataclass
@@ -51,6 +54,9 @@ class WSLSystemGuard:
         self.once = once
         self.stop_requested = False
         self.last_event_by_repo: dict[str, float] = {}
+        self.last_level_by_repo: dict[str, str] = {}
+        self.written_level_by_repo: dict[str, str] = {}
+        self.unwritable_repos: set[str] = set()
         self.cached_repos: list[Path] = []
         self.last_repo_refresh = 0.0
 
@@ -151,8 +157,15 @@ class WSLSystemGuard:
         self.last_repo_refresh = now
         return self.cached_repos
 
+    def _rotate_events(self) -> None:
+        """Keep one older events file, so the log can't fill the disk."""
+        limit = float(self.config["max_events_mb"]) * 1024 * 1024
+        if limit > 0 and self.events_path.exists() and self.events_path.stat().st_size >= limit:
+            self.events_path.replace(self.events_path.with_name(self.events_path.name + ".1"))
+
     def _emit_event(self, event: dict[str, Any]) -> None:
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        self._rotate_events()
         with self.events_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
 
@@ -160,22 +173,49 @@ class WSLSystemGuard:
             json.dumps(event, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-    def _apply_repo_action(self, repo: Path, event: dict[str, Any]) -> None:
-        now = time.time()
-        cooldown = int(self.config["event_cooldown_s"])
-        last = self.last_event_by_repo.get(str(repo), 0.0)
-        if (now - last) < cooldown:
-            return
-
+    def _write_repo_state(self, repo: Path, event: dict[str, Any]) -> None:
+        """Write the event into the repo. One bad repo must not stop the daemon."""
         repo_event = dict(event)
         repo_event["repo"] = str(repo)
-        repo_event_path = repo / ".git" / "wsl-system-guard-state.json"
-        repo_event_path.write_text(
-            json.dumps(repo_event, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        try:
+            (repo / ".git" / REPO_STATE_NAME).write_text(
+                json.dumps(repo_event, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            if str(repo) not in self.unwritable_repos:
+                print(f"Could not write the state file for {repo}: {exc}", file=sys.stderr)
+            self.unwritable_repos.add(str(repo))
+            return
+        self.unwritable_repos.discard(str(repo))
+        self.written_level_by_repo[str(repo)] = str(event["level"])
+
+    def _clear_repo_pressure(self, repo: Path, event: dict[str, Any]) -> None:
+        """Mark the repo normal again. The hook only runs for warning and critical."""
+        written = self.written_level_by_repo.get(str(repo))
+        if written is None and not os.path.exists(repo / ".git" / REPO_STATE_NAME):
+            return
+        # An unknown level with a file means an earlier run may have left it on "critical".
+        if written != "normal":
+            self._write_repo_state(repo, event)
+
+    def _apply_repo_action(self, repo: Path, event: dict[str, Any]) -> None:
+        level = str(event["level"])
+        now = time.time()
+        cooldown = int(self.config["event_cooldown_s"])
+        in_cooldown = (now - self.last_event_by_repo.get(str(repo), 0.0)) < cooldown
+        escalated = level == "critical" and self.last_level_by_repo.get(str(repo)) == "warning"
+        due = escalated or not in_cooldown
+
+        if due or self.written_level_by_repo.get(str(repo)) != level:
+            self._write_repo_state(repo, event)
+        if not due:
+            return
+
+        self.last_event_by_repo[str(repo)] = now
+        self.last_level_by_repo[str(repo)] = level
 
         action_script = repo / ".wsl-system-guard-action"
-        if action_script.exists():
+        if os.path.exists(action_script):
             try:
                 timeout_s = int(self.config["repo_action_timeout_s"])
                 env = os.environ.copy()
@@ -194,8 +234,6 @@ class WSLSystemGuard:
                 )
             except Exception:
                 pass
-
-        self.last_event_by_repo[str(repo)] = now
 
     def run(self) -> int:
         while not self.stop_requested:
@@ -220,6 +258,9 @@ class WSLSystemGuard:
             if level in {"warning", "critical"}:
                 for repo in repos:
                     self._apply_repo_action(repo, event)
+            else:
+                for repo in repos:
+                    self._clear_repo_pressure(repo, event)
 
             if self.once:
                 break
@@ -253,8 +294,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str]) -> int:
-    args = parse_args(argv)
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     guard = WSLSystemGuard(
         config_path=Path(args.config).expanduser(),
         state_dir=Path(args.state_dir).expanduser(),
