@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+APP_DIR="${HOME}/.local/share/wsl-system-guard"
 INSTALL_BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${HOME}/.config/wsl-system-guard"
 STATE_DIR="${HOME}/.local/state/wsl-system-guard"
@@ -14,46 +15,31 @@ CONFIG_PATH="${CONFIG_DIR}/config.json"
 SERVICE_PATH="${SYSTEMD_USER_DIR}/wsl-system-guard.service"
 SERVICE_TEMPLATE="${PROJECT_ROOT}/systemd/wsl-system-guard.service.template"
 
-mkdir -p "${INSTALL_BIN_DIR}" "${CONFIG_DIR}" "${STATE_DIR}" "${SYSTEMD_USER_DIR}"
-
-python3 -m pip install --user --upgrade "${PROJECT_ROOT}"
-
 PYTHON_BIN="$(command -v python3)"
+if ! "${PYTHON_BIN}" -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+  echo "error: Python 3.10 or later is needed, ${PYTHON_BIN} is older" >&2
+  exit 1
+fi
+
+mkdir -p "${APP_DIR}" "${INSTALL_BIN_DIR}" "${CONFIG_DIR}" "${STATE_DIR}" "${SYSTEMD_USER_DIR}"
+
+# Plain copy, no pip: the guard has no dependencies, and Ubuntu 23.04 and later
+# refuse "pip install --user".
+rm -rf "${APP_DIR}/wsl_system_guard"
+cp -R "${PROJECT_ROOT}/src/wsl_system_guard" "${APP_DIR}/"
+cat > "${APP_DIR}/run.py" <<'EOF'
+from wsl_system_guard.daemon import main
+
+raise SystemExit(main())
+EOF
+
 cat > "${GUARD_BIN}" <<EOF
 #!/usr/bin/env bash
-exec "${PYTHON_BIN}" -m wsl_system_guard.daemon "\$@"
+exec "${PYTHON_BIN}" "${APP_DIR}/run.py" "\$@"
 EOF
 chmod +x "${GUARD_BIN}"
 
-if [[ ! -f "${CONFIG_PATH}" ]]; then
-  cat > "${CONFIG_PATH}" <<'JSON'
-{
-  "scan_roots": [
-    "~/code",
-    "~/src",
-    "~/projects"
-  ],
-  "exclude_dir_names": [
-    ".cache",
-    ".local",
-    ".venv",
-    "node_modules",
-    ".mypy_cache",
-    ".pytest_cache"
-  ],
-  "max_scan_depth": 6,
-  "poll_interval_s": 15,
-  "repo_refresh_interval_s": 300,
-  "warn_available_mb": 2048,
-  "critical_available_mb": 1024,
-  "warn_swap_pct": 50.0,
-  "critical_swap_pct": 70.0,
-  "repo_action_timeout_s": 15,
-  "event_cooldown_s": 120
-}
-JSON
-fi
-
+# The guard writes ${CONFIG_PATH} with its defaults on first start.
 sed \
   -e "s|{{GUARD_BIN}}|${GUARD_BIN}|g" \
   -e "s|{{CONFIG_PATH}}|${CONFIG_PATH}|g" \
@@ -61,7 +47,9 @@ sed \
   "${SERVICE_TEMPLATE}" > "${SERVICE_PATH}"
 
 systemctl --user daemon-reload
-systemctl --user enable --now wsl-system-guard.service
+systemctl --user enable wsl-system-guard.service
+# restart, not "enable --now", which leaves an already running older version alone
+systemctl --user restart wsl-system-guard.service
 
 echo "Installed: ${GUARD_BIN}"
 echo "Config: ${CONFIG_PATH}"
