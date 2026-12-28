@@ -27,6 +27,10 @@ outside any single project, so every repo can rely on one neutral monitor.
 bash scripts/install.sh
 ```
 
+This copies the guard to `~/.local/share/wsl-system-guard` (no pip needed) and
+starts the service. Run it again after pulling a new version; it keeps your
+config and restarts the service.
+
 Then verify:
 
 ```bash
@@ -55,7 +59,10 @@ Important keys:
 ## Repo contract
 
 If a repository has an executable script at `.wsl-system-guard-action`, the guard
-will call it on warning and critical events:
+will call it on warning and critical events. The script's `#!` line picks the
+interpreter; without one, or if the file isn't executable, it runs with `sh`.
+A hook that fails, or that is stopped for running longer than
+`repo_action_timeout_s`, is reported in the service's journal.
 
 ```bash
 .wsl-system-guard-action <level>

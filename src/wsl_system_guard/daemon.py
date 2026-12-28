@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,26 +215,60 @@ class WSLSystemGuard:
         self.last_event_by_repo[str(repo)] = now
         self.last_level_by_repo[str(repo)] = level
 
+        self._run_repo_hook(repo, event)
+
+    def _run_repo_hook(self, repo: Path, event: dict[str, Any]) -> None:
+        """Run the repo's hook, if any. Failures are reported, never raised."""
         action_script = repo / ".wsl-system-guard-action"
-        if os.path.exists(action_script):
-            try:
-                timeout_s = int(self.config["repo_action_timeout_s"])
-                env = os.environ.copy()
-                env["WSL_GUARD_LEVEL"] = str(event["level"])
-                env["WSL_GUARD_AVAILABLE_MB"] = str(event["available_mb"])
-                env["WSL_GUARD_SWAP_PERCENT"] = str(event["swap_percent"])
-                env["WSL_GUARD_EVENT_TIME"] = str(event["timestamp"])
-                subprocess.run(
-                    ["/bin/sh", str(action_script), str(event["level"])],
+        if not os.path.exists(action_script):
+            return
+        timeout_s = int(self.config["repo_action_timeout_s"])
+        env = os.environ.copy()
+        env["WSL_GUARD_LEVEL"] = str(event["level"])
+        env["WSL_GUARD_AVAILABLE_MB"] = str(event["available_mb"])
+        env["WSL_GUARD_SWAP_PERCENT"] = str(event["swap_percent"])
+        env["WSL_GUARD_EVENT_TIME"] = str(event["timestamp"])
+        try:
+            # A file, not a pipe: a process the hook leaves in the background would hold a pipe open.
+            with tempfile.TemporaryFile() as errors:
+                process = subprocess.Popen(
+                    [*self._hook_command(action_script), str(event["level"])],
                     cwd=str(repo),
                     env=env,
-                    timeout=timeout_s,
-                    check=False,
-                    capture_output=True,
-                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errors,
+                    start_new_session=True,
                 )
-            except Exception:
-                pass
+                try:
+                    code = process.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    print(f"Hook in {repo} stopped after {timeout_s} s", file=sys.stderr)
+                    return
+                if code != 0:
+                    errors.seek(0)
+                    lines = errors.read().decode("utf-8", "replace").strip().splitlines()
+                    detail = f": {lines[-1]}" if lines else ""
+                    print(f"Hook in {repo} failed with exit code {code}{detail}", file=sys.stderr)
+        except OSError as exc:
+            print(f"Could not run the hook in {repo}: {exc}", file=sys.stderr)
+
+    @staticmethod
+    def _hook_command(script: Path) -> list[str]:
+        """Honour the shebang of an executable hook; run anything else with sh."""
+        if os.access(script, os.X_OK):
+            with script.open("rb") as handle:
+                if handle.read(2) == b"#!":
+                    return [str(script)]
+        return ["/bin/sh", str(script)]
+
+    def _sleep(self, seconds: float) -> None:
+        """Sleep in short steps: a signal doesn't cut time.sleep() short."""
+        end = time.monotonic() + seconds
+        while not self.stop_requested and (left := end - time.monotonic()) > 0:
+            time.sleep(min(left, 0.5))
 
     def run(self) -> int:
         while not self.stop_requested:
@@ -257,6 +292,8 @@ class WSLSystemGuard:
 
             if level in {"warning", "critical"}:
                 for repo in repos:
+                    if self.stop_requested:
+                        break
                     self._apply_repo_action(repo, event)
             else:
                 for repo in repos:
@@ -265,7 +302,7 @@ class WSLSystemGuard:
             if self.once:
                 break
 
-            time.sleep(int(self.config["poll_interval_s"]))
+            self._sleep(int(self.config["poll_interval_s"]))
 
         return 0
 
